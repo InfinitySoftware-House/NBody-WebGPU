@@ -1,0 +1,457 @@
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+html,
+body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+}
+
+#mapCanvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: crosshair;
+}
+
+#simCanvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    pointer-events: none;
+    z-index: 50;
+}
+
+#loading {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.95);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 20px;
+    z-index: 1000;
+    color: #fff;
+    font-family: 'Segoe UI', sans-serif;
+    font-size: 18px;
+    transition: opacity 0.5s ease;
+}
+
+#loading.hidden {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.spinner {
+    width: 50px;
+    height: 50px;
+    border: 4px solid rgba(255, 255, 255, 0.2);
+    border-top-color: #4ade80;
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+#coordinates {
+    position: fixed;
+    top: 15px;
+    left: 230px;
+    padding: 8px 15px;
+    background: rgba(0, 0, 0, 0.7);
+    color: #fff;
+    font-family: 'Consolas', monospace;
+    font-size: 14px;
+    border-radius: 5px;
+    z-index: 100;
+    pointer-events: none;
+}
+
+/* ========================================
+   SIMULATION UI STYLES
+   ======================================== */
+
+#simulation-ui {
+    position: fixed;
+    z-index: 200;
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 13px;
+    user-select: none;
+}
+
+.sim-panel {
+    background: rgba(15, 20, 30, 0.92);
+    border: 1px solid rgba(100, 120, 150, 0.3);
+    border-radius: 10px;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
+    color: #e0e5f0;
+    overflow: hidden;
+}
+
+/* Main Controls Panel - Top Right */
+.sim-controls {
+    position: fixed;
+    top: 15px;
+    right: 15px;
+    width: 240px;
+}
+
+.sim-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 15px;
+    background: linear-gradient(135deg, rgba(60, 80, 120, 0.5), rgba(40, 60, 100, 0.3));
+    border-bottom: 1px solid rgba(100, 120, 150, 0.2);
+}
+
+.sim-title {
+    font-weight: 600;
+    font-size: 14px;
+    color: #fff;
+}
+
+.sim-date {
+    font-size: 12px;
+    color: #8af;
+    font-weight: 500;
+}
+
+/* Time Controls */
+.sim-time-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 15px;
+    border-bottom: 1px solid rgba(100, 120, 150, 0.15);
+}
+
+.sim-btn {
+    width: 36px;
+    height: 36px;
+    border: none;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #3a5a8a, #2a4a7a);
+    color: #fff;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.2s ease;
+}
+
+.sim-btn:hover {
+    background: linear-gradient(135deg, #4a6a9a, #3a5a8a);
+    transform: scale(1.05);
+}
+
+.sim-btn.playing {
+    background: linear-gradient(135deg, #4a8a5a, #3a7a4a);
+}
+
+.play-icon {
+    font-size: 14px;
+}
+
+.sim-speed-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+}
+
+.sim-speed-control label {
+    font-size: 11px;
+    color: #8899aa;
+}
+
+.sim-speed-control input[type="range"] {
+    flex: 1;
+    height: 4px;
+    appearance: none;
+    -webkit-appearance: none;
+    background: rgba(100, 120, 150, 0.3);
+    border-radius: 2px;
+    outline: none;
+}
+
+.sim-speed-control input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #6af;
+    cursor: pointer;
+}
+
+#sim-speed-label {
+    min-width: 30px;
+    text-align: right;
+    font-size: 12px;
+    color: #6af;
+    font-weight: 600;
+}
+
+/* Statistics */
+.sim-stats {
+    padding: 10px 15px;
+    border-bottom: 1px solid rgba(100, 120, 150, 0.15);
+}
+
+.stat-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 4px 0;
+}
+
+.stat-label {
+    color: #8899aa;
+    font-size: 12px;
+}
+
+.stat-value {
+    color: #fff;
+    font-weight: 500;
+}
+
+/* Layer Toggles */
+.sim-layers {
+    padding: 10px 15px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.layer-toggle {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: #99aabb;
+    cursor: pointer;
+}
+
+.layer-toggle input[type="checkbox"] {
+    width: 14px;
+    height: 14px;
+    accent-color: #6af;
+}
+
+/* Empire List Panel - Top Left */
+.sim-empire-list {
+    position: fixed;
+    top: 60px;
+    left: 15px;
+    width: 200px;
+    max-height: 350px;
+}
+
+.empire-list-content {
+    max-height: 300px;
+    overflow-y: auto;
+    padding: 5px;
+}
+
+.empire-list-content::-webkit-scrollbar {
+    width: 6px;
+}
+
+.empire-list-content::-webkit-scrollbar-thumb {
+    background: rgba(100, 120, 150, 0.4);
+    border-radius: 3px;
+}
+
+.empire-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.empire-item:hover {
+    background: rgba(100, 120, 150, 0.2);
+}
+
+.empire-color {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+
+.empire-details {
+    flex: 1;
+    min-width: 0;
+}
+
+.empire-name {
+    font-weight: 500;
+    font-size: 12px;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.empire-stats {
+    font-size: 10px;
+    color: #7788aa;
+}
+
+/* Info Panel - Bottom Left */
+.sim-info-panel {
+    position: fixed;
+    bottom: 15px;
+    left: 15px;
+    width: 260px;
+}
+
+.info-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 15px;
+    background: linear-gradient(135deg, rgba(60, 80, 120, 0.5), rgba(40, 60, 100, 0.3));
+    border-bottom: 1px solid rgba(100, 120, 150, 0.2);
+}
+
+.info-title {
+    font-weight: 600;
+    font-size: 14px;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.close-btn {
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #8899aa;
+    font-size: 18px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.close-btn:hover {
+    background: rgba(255, 100, 100, 0.2);
+    color: #f88;
+}
+
+.info-content {
+    padding: 12px 15px;
+    max-height: 300px;
+    overflow-y: auto;
+}
+
+.info-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 5px 0;
+    border-bottom: 1px solid rgba(100, 120, 150, 0.1);
+}
+
+.info-label {
+    color: #8899aa;
+    font-size: 12px;
+}
+
+.info-value {
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.empire-color-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+}
+
+.info-section {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(100, 120, 150, 0.2);
+}
+
+.info-section-title {
+    font-size: 11px;
+    color: #6af;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    display: block;
+    margin-bottom: 8px;
+}
+
+.resource-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+}
+
+.resource-item {
+    background: rgba(100, 120, 150, 0.15);
+    padding: 6px 8px;
+    border-radius: 4px;
+    text-align: center;
+    font-size: 11px;
+}
+
+.city-list {
+    max-height: 120px;
+    overflow-y: auto;
+}
+
+.city-list-item {
+    padding: 5px 8px;
+    font-size: 11px;
+    color: #aabbcc;
+    cursor: pointer;
+    border-radius: 4px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.city-list-item:hover {
+    background: rgba(100, 120, 150, 0.2);
+    color: #fff;
+}
+
+.city-list-item .goto-icon {
+    opacity: 0;
+    font-size: 10px;
+    transition: opacity 0.15s ease;
+}
+
+.city-list-item:hover .goto-icon {
+    opacity: 1;
+}

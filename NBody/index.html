@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebGPU N-Body Simulation</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+
+<body>
+    <canvas id="canvas"></canvas>
+
+    <div id="fps-counter">FPS: --</div>
+
+    <div id="controls">
+        <h2>N-Body Simulation</h2>
+
+        <div class="control-group">
+            <label for="shape">Shape:</label>
+            <select id="shape">
+                <option value="galaxy">Galaxy</option>
+                <option value="cube">Cube</option>
+                <option value="sphere">Sphere</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <label for="particleCount">Particles:</label>
+            <div class="input-row">
+                <input type="range" id="particleCount" min="5000" max="500000" step="5000" value="20000">
+                <input type="number" id="particleCountInput" value="20000" min="5000" max="500000" step="5000">
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label for="diameter">Diameter (AU):</label>
+            <div class="input-row">
+                <input type="range" id="diameter" min="0.5" max="10.0" step="0.1" value="2.5">
+                <input type="number" id="diameterInput" value="2.5" min="0.5" max="10.0" step="0.1">
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label for="timeStep">Time Step (s):</label>
+            <div class="input-row">
+                <input type="range" id="timeStep" min="60" max="200" step="10" value="200">
+                <input type="number" id="timeStepInput" value="200" min="60" max="200" step="10">
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label for="gravity">Gravity (x 1e-11):</label>
+            <div class="input-row">
+                <input type="range" id="gravity" min="1.0" max="10.0" step="0.01" value="6.67">
+                <input type="number" id="gravityInput" value="6.67" min="1.0" max="10.0" step="0.01">
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label for="softening">Softening (x 1e9):</label>
+            <div class="input-row">
+                <input type="range" id="softening" min="0.1" max="10.0" step="0.1" value="2.0">
+                <input type="number" id="softeningInput" value="2.0" min="0.1" max="10.0" step="0.1">
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label for="damping">Damping:</label>
+            <div class="input-row">
+                <input type="range" id="damping" min="0.9" max="1.0" step="0.001" value="1.0">
+                <input type="number" id="dampingInput" value="1.0" min="0.9" max="1.0" step="0.001">
+            </div>
+        </div>
+
+        <button id="resetBtn">Reset Simulation</button>
+        <button id="pauseBtn">Pause</button>
+    </div>
+
+    <div id="info">
+        Drag to rotate • Scroll to zoom • Right-drag to pan
+    </div>
+
+    <script type="module" src="main.js"></script>
+</body>
+
+</html>
