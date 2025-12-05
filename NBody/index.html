@@ -26,6 +26,23 @@
         </div>
 
         <div class="control-group">
+            <label for="algorithm">Algorithm:</label>
+            <select id="algorithm">
+                <option value="barnes-hut" selected>Barnes-Hut (O(n log n))</option>
+                <option value="brute-force">Brute Force (O(n²))</option>
+            </select>
+        </div>
+
+        <div class="control-group">
+            <label for="theta">Theta (θ):</label>
+            <div class="input-row">
+                <input type="range" id="theta" min="0.3" max="1.5" step="0.1" value="0.7">
+                <input type="number" id="thetaInput" value="0.7" min="0.3" max="1.5" step="0.1">
+            </div>
+            <small style="color: #888; font-size: 0.8em;">Lower = more accurate, Higher = faster</small>
+        </div>
+
+        <div class="control-group">
             <label for="particleCount">Particles:</label>
             <div class="input-row">
                 <input type="range" id="particleCount" min="5000" max="500000" step="5000" value="20000">

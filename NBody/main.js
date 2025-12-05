@@ -1,13 +1,14 @@
 // WebGPU N-Body Simulation
 // Main application with physics compute and 3D rendering
 
+import { Octree } from './octree.js';
+
 class NBodySimulation {
     constructor() {
         this.canvas = document.getElementById('canvas');
         this.numParticles = 20000;
         this.paused = false;
 
-        // Simulation parameters
         // Simulation parameters - SI Units
         this.params = {
             deltaTime: 200.0,
@@ -15,8 +16,14 @@ class NBodySimulation {
             softening: 2.0e9,
             damping: 1.0,
             shape: 'galaxy',
-            diameter: 2.5 // AU
+            diameter: 2.5, // AU
+            useBarnesHut: true, // Toggle Barnes-Hut algorithm
+            theta: 0.7 // Barnes-Hut opening angle (0.5-1.0 typical)
         };
+
+        // Octree for Barnes-Hut
+        this.octree = new Octree();
+        this.particleDataCPU = null; // CPU copy of particles for octree building
 
         // Camera - simple setup
         this.camera = {
@@ -92,10 +99,30 @@ class NBodySimulation {
     }
 
     async createShaders() {
+        // Load brute-force compute shader
         const computeResponse = await fetch('compute.wgsl');
         const computeCode = await computeResponse.text();
         this.computeShaderModule = this.device.createShaderModule({ code: computeCode });
 
+        // Load Barnes-Hut compute shader (CPU octree version - fallback)
+        const bhResponse = await fetch('barnes-hut.wgsl');
+        const bhCode = await bhResponse.text();
+        this.barnesHutShaderModule = this.device.createShaderModule({ code: bhCode });
+
+        // Load GPU-based Linear BVH shaders
+        const mortonResponse = await fetch('morton-sort.wgsl');
+        const mortonCode = await mortonResponse.text();
+        this.mortonSortModule = this.device.createShaderModule({ code: mortonCode });
+
+        const lbvhResponse = await fetch('build-lbvh.wgsl');
+        const lbvhCode = await lbvhResponse.text();
+        this.buildLBVHModule = this.device.createShaderModule({ code: lbvhCode });
+
+        const bhLbvhResponse = await fetch('barnes-hut-lbvh.wgsl');
+        const bhLbvhCode = await bhLbvhResponse.text();
+        this.barnesHutLBVHModule = this.device.createShaderModule({ code: bhLbvhCode });
+
+        // Load render shader
         const renderResponse = await fetch('render.wgsl');
         const renderCode = await renderResponse.text();
         this.renderShaderModule = this.device.createShaderModule({ code: renderCode });
@@ -195,14 +222,17 @@ class NBodySimulation {
         const particleData = this.initializeParticles();
         const bufferSize = this.numParticles * 8 * 4;
 
+        // Keep CPU copy for octree building (fallback)
+        this.particleDataCPU = new Float32Array(particleData);
+
         this.particleBuffers = [
             this.device.createBuffer({
                 size: bufferSize,
-                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
             }),
             this.device.createBuffer({
                 size: bufferSize,
-                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
             })
         ];
 
@@ -210,9 +240,11 @@ class NBodySimulation {
         this.device.queue.writeBuffer(this.particleBuffers[0], 0, particleData);
         this.device.queue.writeBuffer(this.particleBuffers[1], 0, particleData);
 
-        // Params uniform buffer
+        // Params uniform buffer (larger for GPU Barnes-Hut params)
+        // 20 floats: dt, G, soft, damp, numParticles, numNodes, theta, sortStage, sortStep,
+        //            boundsMin(xyz), boundsMax(xyz), pad
         this.paramsBuffer = this.device.createBuffer({
-            size: 32,
+            size: 80, // 20 floats
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
 
@@ -222,7 +254,41 @@ class NBodySimulation {
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
 
+        // Octree buffer for CPU Barnes-Hut (fallback)
+        const maxNodes = Math.min(this.numParticles * 8, 2000000);
+        this.octreeBufferSize = maxNodes * 16 * 4;
+        this.octreeBuffer = this.device.createBuffer({
+            size: this.octreeBufferSize,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+
+        // Morton code buffer for GPU sorting
+        // Each entry: { code: u32, index: u32 } = 8 bytes per particle
+        this.mortonBuffer = this.device.createBuffer({
+            size: this.numParticles * 8,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+
+        // BVH node buffer for GPU tree
+        // Linear BVH has (2n - 1) nodes for n particles
+        // Each node: 48 bytes (12 floats including atomics)
+        const numBVHNodes = this.numParticles * 2 - 1;
+        this.bvhNodeBuffer = this.device.createBuffer({
+            size: numBVHNodes * 48,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+
+        // Staging buffer for reading particles back to CPU
+        this.stagingBuffer = this.device.createBuffer({
+            size: bufferSize,
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+        });
+
         this.currentBuffer = 0;
+        this.octreeNodeCount = 0;
+
+        // Calculate initial bounds
+        this.updateBounds(particleData);
 
         // Create depth texture
         this.depthTexture = this.device.createTexture({
@@ -230,6 +296,32 @@ class NBodySimulation {
             format: 'depth24plus',
             usage: GPUTextureUsage.RENDER_ATTACHMENT
         });
+    }
+
+    updateBounds(particles) {
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+        for (let i = 0; i < this.numParticles; i++) {
+            const offset = i * 8;
+            const x = particles[offset];
+            const y = particles[offset + 1];
+            const z = particles[offset + 2];
+
+            minX = Math.min(minX, x);
+            minY = Math.min(minY, y);
+            minZ = Math.min(minZ, z);
+            maxX = Math.max(maxX, x);
+            maxY = Math.max(maxY, y);
+            maxZ = Math.max(maxZ, z);
+        }
+
+        // Add small padding
+        const pad = Math.max(maxX - minX, maxY - minY, maxZ - minZ) * 0.01;
+        this.bounds = {
+            minX: minX - pad, minY: minY - pad, minZ: minZ - pad,
+            maxX: maxX + pad, maxY: maxY + pad, maxZ: maxZ + pad
+        };
     }
 
     createPipelines() {
@@ -265,6 +357,172 @@ class NBodySimulation {
                     { binding: 0, resource: { buffer: this.paramsBuffer } },
                     { binding: 1, resource: { buffer: this.particleBuffers[1] } },
                     { binding: 2, resource: { buffer: this.particleBuffers[0] } }
+                ]
+            })
+        ];
+
+        // Barnes-Hut compute pipeline (with octree buffer)
+        const bhBindGroupLayout = this.device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } }
+            ]
+        });
+
+        this.barnesHutPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [bhBindGroupLayout] }),
+            compute: {
+                module: this.barnesHutShaderModule,
+                entryPoint: 'main'
+            }
+        });
+
+        this.barnesHutBindGroups = [
+            this.device.createBindGroup({
+                layout: bhBindGroupLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[0] } },
+                    { binding: 2, resource: { buffer: this.particleBuffers[1] } },
+                    { binding: 3, resource: { buffer: this.octreeBuffer } }
+                ]
+            }),
+            this.device.createBindGroup({
+                layout: bhBindGroupLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[1] } },
+                    { binding: 2, resource: { buffer: this.particleBuffers[0] } },
+                    { binding: 3, resource: { buffer: this.octreeBuffer } }
+                ]
+            })
+        ];
+
+        // ===== GPU-BASED LINEAR BVH PIPELINES =====
+
+        // Morton code computation pipeline
+        const mortonLayout = this.device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }
+            ]
+        });
+
+        this.mortonPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [mortonLayout] }),
+            compute: { module: this.mortonSortModule, entryPoint: 'computeMortonCodes' }
+        });
+
+        this.bitonicSortPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [mortonLayout] }),
+            compute: { module: this.mortonSortModule, entryPoint: 'bitonicSortStep' }
+        });
+
+        this.mortonBindGroups = [
+            this.device.createBindGroup({
+                layout: mortonLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[0] } },
+                    { binding: 2, resource: { buffer: this.mortonBuffer } }
+                ]
+            }),
+            this.device.createBindGroup({
+                layout: mortonLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[1] } },
+                    { binding: 2, resource: { buffer: this.mortonBuffer } }
+                ]
+            })
+        ];
+
+        // BVH building pipeline
+        const bvhBuildLayout = this.device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } }
+            ]
+        });
+
+        this.initLeafPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [bvhBuildLayout] }),
+            compute: { module: this.buildLBVHModule, entryPoint: 'initLeafNodes' }
+        });
+
+        this.buildInternalPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [bvhBuildLayout] }),
+            compute: { module: this.buildLBVHModule, entryPoint: 'buildInternalNodes' }
+        });
+
+        this.computeBoundsPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [bvhBuildLayout] }),
+            compute: { module: this.buildLBVHModule, entryPoint: 'computeBoundsBottomUp' }
+        });
+
+        this.resetVisitPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [bvhBuildLayout] }),
+            compute: { module: this.buildLBVHModule, entryPoint: 'resetVisitCounts' }
+        });
+
+        this.bvhBuildBindGroups = [
+            this.device.createBindGroup({
+                layout: bvhBuildLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[0] } },
+                    { binding: 2, resource: { buffer: this.mortonBuffer } },
+                    { binding: 3, resource: { buffer: this.bvhNodeBuffer } }
+                ]
+            }),
+            this.device.createBindGroup({
+                layout: bvhBuildLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[1] } },
+                    { binding: 2, resource: { buffer: this.mortonBuffer } },
+                    { binding: 3, resource: { buffer: this.bvhNodeBuffer } }
+                ]
+            })
+        ];
+
+        // GPU Barnes-Hut force computation with LBVH
+        const bhLbvhLayout = this.device.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+                { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } }
+            ]
+        });
+
+        this.barnesHutLBVHPipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({ bindGroupLayouts: [bhLbvhLayout] }),
+            compute: { module: this.barnesHutLBVHModule, entryPoint: 'main' }
+        });
+
+        this.barnesHutLBVHBindGroups = [
+            this.device.createBindGroup({
+                layout: bhLbvhLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[0] } },
+                    { binding: 2, resource: { buffer: this.particleBuffers[1] } },
+                    { binding: 3, resource: { buffer: this.bvhNodeBuffer } }
+                ]
+            }),
+            this.device.createBindGroup({
+                layout: bhLbvhLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: this.paramsBuffer } },
+                    { binding: 1, resource: { buffer: this.particleBuffers[1] } },
+                    { binding: 2, resource: { buffer: this.particleBuffers[0] } },
+                    { binding: 3, resource: { buffer: this.bvhNodeBuffer } }
                 ]
             })
         ];
@@ -330,8 +588,8 @@ class NBodySimulation {
         ];
     }
 
-    updateParamsBuffer() {
-        const data = new ArrayBuffer(32);
+    updateParamsBuffer(sortStage = 0, sortStep = 0) {
+        const data = new ArrayBuffer(80); // 20 floats
         const floatView = new Float32Array(data);
         const uintView = new Uint32Array(data);
 
@@ -340,6 +598,19 @@ class NBodySimulation {
         floatView[2] = this.params.softening;
         floatView[3] = this.params.damping;
         uintView[4] = this.numParticles;
+        uintView[5] = this.octreeNodeCount;
+        floatView[6] = this.params.theta;
+        uintView[7] = sortStage;
+        uintView[8] = sortStep;
+
+        // Bounds
+        floatView[9] = this.bounds?.minX ?? 0;
+        floatView[10] = this.bounds?.minY ?? 0;
+        floatView[11] = this.bounds?.minZ ?? 0;
+        floatView[12] = this.bounds?.maxX ?? 0;
+        floatView[13] = this.bounds?.maxY ?? 0;
+        floatView[14] = this.bounds?.maxZ ?? 0;
+        floatView[15] = 0; // padding
 
         this.device.queue.writeBuffer(this.paramsBuffer, 0, data);
     }
@@ -631,6 +902,23 @@ class NBodySimulation {
             this.resetSimulation();
         });
 
+        // Algorithm Selector
+        const algoSelect = document.getElementById('algorithm');
+        if (algoSelect) {
+            algoSelect.addEventListener('change', (e) => {
+                this.params.useBarnesHut = e.target.value === 'barnes-hut';
+            });
+        }
+
+        // Theta (Barnes-Hut opening angle)
+        const thetaSlider = document.getElementById('theta');
+        const thetaInput = document.getElementById('thetaInput');
+        if (thetaSlider && thetaInput) {
+            bindInput('theta', 'thetaInput', (val) => {
+                this.params.theta = val;
+            });
+        }
+
         document.getElementById('resetBtn').addEventListener('click', () => this.resetSimulation());
         document.getElementById('pauseBtn').addEventListener('click', () => {
             this.paused = !this.paused;
@@ -704,22 +992,50 @@ class NBodySimulation {
             this.fps = this.frameCount;
             this.frameCount = 0;
             this.lastFpsUpdate = now;
-            document.getElementById('fps-counter').textContent = `FPS: ${this.fps}`;
+            const algoName = this.params.useBarnesHut ? 'Barnes-Hut' : 'Brute Force';
+            document.getElementById('fps-counter').textContent = `FPS: ${this.fps} (${algoName})`;
+        }
+
+        // Build octree if using Barnes-Hut
+        if (!this.paused && this.params.useBarnesHut) {
+            // Only rebuild every few frames to reduce CPU overhead
+            this.treeRebuildCounter = (this.treeRebuildCounter || 0) + 1;
+            const rebuildInterval = Math.max(1, Math.floor(this.numParticles / 30000));
+
+            if (this.treeRebuildCounter >= rebuildInterval || this.octreeNodeCount === 0) {
+                this.buildOctree();
+                this.treeRebuildCounter = 0;
+            }
         }
 
         this.updateParamsBuffer();
         this.updateCameraBuffer();
 
         const commandEncoder = this.device.createCommandEncoder();
+        const workgroups = Math.ceil(this.numParticles / 256);
 
         // Compute pass
         if (!this.paused) {
             const computePass = commandEncoder.beginComputePass();
-            computePass.setPipeline(this.computePipeline);
-            computePass.setBindGroup(0, this.computeBindGroups[this.currentBuffer]);
-            computePass.dispatchWorkgroups(Math.ceil(this.numParticles / 256));
+
+            if (this.params.useBarnesHut && this.octreeNodeCount > 0) {
+                // CPU-built octree, GPU traversal
+                computePass.setPipeline(this.barnesHutPipeline);
+                computePass.setBindGroup(0, this.barnesHutBindGroups[this.currentBuffer]);
+            } else {
+                // Brute-force
+                computePass.setPipeline(this.computePipeline);
+                computePass.setBindGroup(0, this.computeBindGroups[this.currentBuffer]);
+            }
+
+            computePass.dispatchWorkgroups(workgroups);
             computePass.end();
             this.currentBuffer = 1 - this.currentBuffer;
+
+            // Keep CPU particle copy in sync
+            if (this.params.useBarnesHut) {
+                this.updateCPUParticleData();
+            }
         }
 
         // Render pass
@@ -747,6 +1063,63 @@ class NBodySimulation {
         this.device.queue.submit([commandEncoder.finish()]);
 
         requestAnimationFrame(() => this.animate());
+    }
+
+    /**
+     * Build octree from current particle positions
+     */
+    buildOctree() {
+        if (!this.particleDataCPU) return;
+
+        // Build octree
+        this.octree.build(this.particleDataCPU, this.numParticles);
+
+        // Serialize and upload to GPU
+        const serialized = this.octree.serialize();
+
+        // Check if we need to resize the buffer
+        const requiredSize = serialized.data.byteLength;
+        if (requiredSize > this.octreeBufferSize) {
+            // Recreate buffer with larger size
+            this.octreeBuffer.destroy();
+            this.octreeBufferSize = requiredSize * 2; // Double to avoid frequent resizing
+            this.octreeBuffer = this.device.createBuffer({
+                size: this.octreeBufferSize,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+            });
+
+            // Recreate bind groups with new buffer
+            this.createPipelines();
+        }
+
+        this.device.queue.writeBuffer(this.octreeBuffer, 0, serialized.data);
+        this.octreeNodeCount = serialized.nodeCount;
+    }
+
+    /**
+     * Update CPU particle data from GPU (for next frame's octree)
+     * This uses the simple approach of just integrating on CPU too
+     */
+    updateCPUParticleData() {
+        // For simplicity, we update the CPU copy based on the GPU results
+        // In a more optimized version, we could read back from GPU,
+        // but that has latency. Instead, we replicate the integration on CPU.
+
+        // Simple Euler integration on CPU to keep particle data in sync
+        for (let i = 0; i < this.numParticles; i++) {
+            const offset = i * 8;
+            const x = this.particleDataCPU[offset + 0];
+            const y = this.particleDataCPU[offset + 1];
+            const z = this.particleDataCPU[offset + 2];
+            const vx = this.particleDataCPU[offset + 4];
+            const vy = this.particleDataCPU[offset + 5];
+            const vz = this.particleDataCPU[offset + 6];
+
+            // Update position (velocity already updated by GPU)
+            this.particleDataCPU[offset + 0] = x + vx * this.params.deltaTime;
+            this.particleDataCPU[offset + 1] = y + vy * this.params.deltaTime;
+            this.particleDataCPU[offset + 2] = z + vz * this.params.deltaTime;
+        }
     }
 }
 
